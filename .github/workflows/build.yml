@@ -1,4 +1,3 @@
-
 name: Build Cydia Repo
 
 on:
@@ -19,22 +18,6 @@ jobs:
       - name: Generate project files
         run: |
           mkdir -p app
-          cat > app/Makefile <<'EOF'
-          ARCHS = armv7
-          TARGET = iphone:clang:9.3:9.0
-
-          include $(THEOS)/makefiles/common.mk
-
-          APPLICATION_NAME = FileManager
-
-          FileManager_FILES = main.m AppDelegate.m RootViewController.m
-          FileManager_FRAMEWORKS = UIKit Foundation QuickLook
-          FileManager_CFLAGS = -fobjc-arc
-          FileManager_CODESIGN_FLAGS = -Sentitlements.plist
-          FileManager_INSTALL_PATH = /Applications
-
-          include $(THEOS_MAKE_PATH)/application.mk
-          EOF
 
           cat > app/control <<'EOF'
           Package: com.example.filemanager
@@ -118,7 +101,7 @@ jobs:
 
           cat > app/postinst <<'EOF'
           #!/bin/sh
-          uicache -a >/dev/null 2>&1 || uicache >/dev/null 2>&1 || true
+          uicache >/dev/null 2>&1 || uicache -a >/dev/null 2>&1 || true
           exit 0
           EOF
           chmod +x app/postinst
@@ -179,6 +162,7 @@ jobs:
 
           cat > app/RootViewController.m <<'EOF'
           #import "RootViewController.h"
+          #import <dispatch/dispatch.h>
 
           @interface RootViewController ()
           @property (nonatomic, copy) NSString *currentPath;
@@ -400,43 +384,106 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            make git perl curl bzip2 dpkg-dev fakeroot \
-            libplist-dev libssl-dev libxml2-dev pkg-config clang
+            make git perl curl bzip2 file \
+            dpkg-dev fakeroot \
+            clang lld llvm \
+            libplist-dev libssl-dev libxml2-dev pkg-config
 
           if ! command -v ldid >/dev/null 2>&1; then
             git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
             make -C /tmp/ldid -j"$(nproc)"
             sudo cp /tmp/ldid/ldid /usr/local/bin/ldid
+            sudo chmod +x /usr/local/bin/ldid
           fi
 
-      - name: Setup Theos + SDK
-        run: |
-          export THEOS="$HOME/theos"
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$THEOS/sdks"
-          git -C "$THEOS/sdks" sparse-checkout set iPhoneOS9.3.sdk || true
-
-          if [ ! -d "$THEOS/sdks/iPhoneOS9.3.sdk" ]; then
-            git -C "$THEOS/sdks" sparse-checkout set iPhoneOS9.0.sdk
-            sed -i 's/iphone:clang:9.3:9.0/iphone:clang:9.0:9.0/' app/Makefile
+          if ! command -v ld64.lld >/dev/null 2>&1; then
+            LLD=$(find /usr/lib/llvm-*/bin -name lld 2>/dev/null | head -n1)
+            if [ -n "$LLD" ]; then
+              sudo ln -sf "$LLD" /usr/local/bin/ld64.lld
+            fi
           fi
 
-          cp /usr/local/bin/ldid "$THEOS/bin/ldid"
-          chmod +x "$THEOS/bin/ldid"
-          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
-
-      - name: Build .deb
+      - name: Download iOS SDK
         run: |
-          export THEOS="$HOME/theos"
-          cd app
-          make package FINALPACKAGE=1
+          git clone --depth 1 --filter=blob:none --no-checkout \
+            https://github.com/theos/sdks.git /tmp/sdks
 
-      - name: Prepare Cydia repo
+          AVAILABLE=$(git -C /tmp/sdks ls-tree -d --name-only HEAD)
+
+          if echo "$AVAILABLE" | grep -q '^iPhoneOS9\.3\.sdk$'; then
+            SDK_NAME="iPhoneOS9.3.sdk"
+          elif echo "$AVAILABLE" | grep -q '^iPhoneOS9\.0\.sdk$'; then
+            SDK_NAME="iPhoneOS9.0.sdk"
+          elif echo "$AVAILABLE" | grep -q '^iPhoneOS10\.3\.sdk$'; then
+            SDK_NAME="iPhoneOS10.3.sdk"
+          else
+            SDK_NAME=$(echo "$AVAILABLE" | grep '^iPhoneOS.*\.sdk$' | sort -V | head -n1)
+          fi
+
+          echo "Using SDK: $SDK_NAME"
+
+          git -C /tmp/sdks sparse-checkout init --cone
+          git -C /tmp/sdks sparse-checkout set "$SDK_NAME"
+          git -C /tmp/sdks checkout
+
+          echo "SDK=/tmp/sdks/$SDK_NAME" >> "$GITHUB_ENV"
+
+      - name: Compile app
         run: |
-          mkdir -p public/debs
-          cp app/packages/*.deb public/debs/
+          mkdir -p build
 
+          LLD=$(command -v ld64.lld || true)
+          if [ -z "$LLD" ]; then
+            LLD=/usr/local/bin/ld64.lld
+          fi
+
+          echo "Using linker: $LLD"
+          clang --version
+          ldid -h || true
+
+          clang \
+            -target armv7-apple-ios9.0 \
+            -arch armv7 \
+            -miphoneos-version-min=9.0 \
+            -isysroot "$SDK" \
+            -fobjc-arc \
+            -fblocks \
+            -O2 \
+            --ld-path="$LLD" \
+            -framework UIKit \
+            -framework Foundation \
+            -framework QuickLook \
+            app/main.m \
+            app/AppDelegate.m \
+            app/RootViewController.m \
+            -o build/FileManager
+
+          ldid -Sapp/entitlements.plist build/FileManager
+
+          file build/FileManager
+          ls -lh build/FileManager
+
+      - name: Package .deb
+        run: |
+          mkdir -p layout/Applications/FileManager.app layout/DEBIAN public/debs
+
+          cp build/FileManager layout/Applications/FileManager.app/FileManager
+          cp app/Info.plist layout/Applications/FileManager.app/Info.plist
+          cp app/control layout/DEBIAN/control
+          cp app/postinst layout/DEBIAN/postinst
+
+          chmod 755 layout/Applications/FileManager.app/FileManager
+          chmod 644 layout/Applications/FileManager.app/Info.plist
+          chmod 644 layout/DEBIAN/control
+          chmod 755 layout/DEBIAN/postinst
+
+          dpkg-deb --build --root-owner-group layout \
+            "public/debs/com.example.filemanager_1.0_iphoneos-arm.deb"
+
+          ls -lh public/debs
+
+      - name: Build Cydia repo metadata
+        run: |
           cd public
           dpkg-scanpackages debs /dev/null > Packages
           gzip -9c Packages > Packages.gz
@@ -465,7 +512,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: filemanager-deb
-          path: app/packages/*.deb
+          path: public/debs/*.deb
 
       - name: Publish gh-pages
         uses: peaceiris/actions-gh-pages@v4
