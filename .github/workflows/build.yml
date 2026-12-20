@@ -386,8 +386,10 @@ jobs:
           sudo apt-get install -y \
             make git perl curl bzip2 file \
             dpkg-dev fakeroot \
-            clang lld llvm \
-            libplist-dev libssl-dev libxml2-dev pkg-config
+            clang llvm \
+            libplist-dev libssl-dev libxml2-dev pkg-config \
+            autoconf automake libtool flex bison \
+            uuid-dev zlib1g-dev libbz2-dev
 
           if ! command -v ldid >/dev/null 2>&1; then
             git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
@@ -396,12 +398,22 @@ jobs:
             sudo chmod +x /usr/local/bin/ldid
           fi
 
-          if ! command -v ld64.lld >/dev/null 2>&1; then
-            LLD=$(find /usr/lib/llvm-*/bin -name lld 2>/dev/null | head -n1)
-            if [ -n "$LLD" ]; then
-              sudo ln -sf "$LLD" /usr/local/bin/ld64.lld
-            fi
-          fi
+      - name: Build cctools ld64 (armv7 support)
+        run: |
+          git clone --depth 1 https://github.com/tpoechtrager/cctools-port.git /tmp/cctools-port
+          cd /tmp/cctools-port/cctools
+          ./configure \
+            --target=arm-apple-darwin \
+            --prefix=/tmp/cctools \
+            --disable-lto-support \
+            CFLAGS="-O2 -Wno-error" \
+            CXXFLAGS="-O2 -Wno-error"
+          make -j"$(nproc)"
+          make install
+
+          ln -sf /tmp/cctools/bin/arm-apple-darwin-ld /tmp/cctools/bin/ld
+          ln -sf /tmp/cctools/bin/arm-apple-darwin-ld /tmp/cctools/bin/ld64
+          ls -lh /tmp/cctools/bin/ld
 
       - name: Download iOS SDK
         run: |
@@ -414,8 +426,6 @@ jobs:
             SDK_NAME="iPhoneOS9.3.sdk"
           elif echo "$AVAILABLE" | grep -q '^iPhoneOS9\.0\.sdk$'; then
             SDK_NAME="iPhoneOS9.0.sdk"
-          elif echo "$AVAILABLE" | grep -q '^iPhoneOS10\.3\.sdk$'; then
-            SDK_NAME="iPhoneOS10.3.sdk"
           else
             SDK_NAME=$(echo "$AVAILABLE" | grep '^iPhoneOS.*\.sdk$' | sort -V | head -n1)
           fi
@@ -432,15 +442,6 @@ jobs:
         run: |
           mkdir -p build
 
-          LLD=$(command -v ld64.lld || true)
-          if [ -z "$LLD" ]; then
-            LLD=/usr/local/bin/ld64.lld
-          fi
-
-          echo "Using linker: $LLD"
-          clang --version
-          ldid -h || true
-
           clang \
             -target armv7-apple-ios9.0 \
             -arch armv7 \
@@ -449,7 +450,7 @@ jobs:
             -fobjc-arc \
             -fblocks \
             -O2 \
-            --ld-path="$LLD" \
+            -B/tmp/cctools/bin \
             -framework UIKit \
             -framework Foundation \
             -framework QuickLook \
