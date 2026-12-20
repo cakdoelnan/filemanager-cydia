@@ -1,1 +1,474 @@
 
+name: Build Cydia Repo
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate project files
+        run: |
+          mkdir -p app
+          cat > app/Makefile <<'EOF'
+          ARCHS = armv7
+          TARGET = iphone:clang:9.3:9.0
+
+          include $(THEOS)/makefiles/common.mk
+
+          APPLICATION_NAME = FileManager
+
+          FileManager_FILES = main.m AppDelegate.m RootViewController.m
+          FileManager_FRAMEWORKS = UIKit Foundation QuickLook
+          FileManager_CFLAGS = -fobjc-arc
+          FileManager_CODESIGN_FLAGS = -Sentitlements.plist
+          FileManager_INSTALL_PATH = /Applications
+
+          include $(THEOS_MAKE_PATH)/application.mk
+          EOF
+
+          cat > app/control <<'EOF'
+          Package: com.example.filemanager
+          Name: File Manager
+          Version: 1.0
+          Architecture: iphoneos-arm
+          Description: Simple root file manager for iOS 9 (iPhone 4S)
+          Maintainer: yourname
+          Author: yourname
+          Section: Utilities
+          Depends: firmware (>= 9.0)
+          EOF
+
+          cat > app/Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+            "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleExecutable</key>
+              <string>FileManager</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.example.filemanager</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>FileManager</string>
+              <key>CFBundleDisplayName</key>
+              <string>File Manager</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>LSRequiresIPhoneOS</key>
+              <true/>
+              <key>MinimumOSVersion</key>
+              <string>9.0</string>
+              <key>UIDeviceFamily</key>
+              <array>
+                  <integer>1</integer>
+              </array>
+              <key>UIRequiredDeviceCapabilities</key>
+              <array>
+                  <string>armv7</string>
+              </array>
+              <key>UISupportedInterfaceOrientations</key>
+              <array>
+                  <string>UIInterfaceOrientationPortrait</string>
+              </array>
+              <key>CFBundleSupportedPlatforms</key>
+              <array>
+                  <string>iPhoneOS</string>
+              </array>
+          </dict>
+          </plist>
+          EOF
+
+          cat > app/entitlements.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+            "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>platform-application</key>
+              <true/>
+              <key>com.apple.private.security.no-sandbox</key>
+              <true/>
+              <key>com.apple.private.security.container-required</key>
+              <false/>
+              <key>com.apple.private.security.storage.AppDataContainers</key>
+              <false/>
+              <key>get-task-allow</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+
+          cat > app/postinst <<'EOF'
+          #!/bin/sh
+          uicache -a >/dev/null 2>&1 || uicache >/dev/null 2>&1 || true
+          exit 0
+          EOF
+          chmod +x app/postinst
+
+          cat > app/main.m <<'EOF'
+          #import <UIKit/UIKit.h>
+          #import "AppDelegate.h"
+
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  return UIApplicationMain(argc, argv, nil,
+                                           NSStringFromClass([AppDelegate class]));
+              }
+          }
+          EOF
+
+          cat > app/AppDelegate.h <<'EOF'
+          #import <UIKit/UIKit.h>
+
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @property (strong, nonatomic) UIWindow *window;
+          @end
+          EOF
+
+          cat > app/AppDelegate.m <<'EOF'
+          #import "AppDelegate.h"
+          #import "RootViewController.h"
+
+          @implementation AppDelegate
+
+          - (BOOL)application:(UIApplication *)application
+          didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+              self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+
+              RootViewController *root =
+                  [[RootViewController alloc] initWithPath:@"/var/mobile/Media"];
+              UINavigationController *nav =
+                  [[UINavigationController alloc] initWithRootViewController:root];
+
+              self.window.rootViewController = nav;
+              [self.window makeKeyAndVisible];
+              return YES;
+          }
+
+          @end
+          EOF
+
+          cat > app/RootViewController.h <<'EOF'
+          #import <UIKit/UIKit.h>
+          #import <QuickLook/QuickLook.h>
+
+          @interface RootViewController : UITableViewController <QLPreviewControllerDataSource>
+
+          - (instancetype)initWithPath:(NSString *)path;
+
+          @end
+          EOF
+
+          cat > app/RootViewController.m <<'EOF'
+          #import "RootViewController.h"
+
+          @interface RootViewController ()
+          @property (nonatomic, copy) NSString *currentPath;
+          @property (nonatomic, strong) NSArray<NSString *> *items;
+          @property (nonatomic, strong) NSURL *previewURL;
+          @end
+
+          @implementation RootViewController
+
+          - (instancetype)initWithPath:(NSString *)path {
+              self = [super initWithStyle:UITableViewStylePlain];
+              if (self) {
+                  _currentPath = [path copy];
+              }
+              return self;
+          }
+
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+
+              if ([self.currentPath isEqualToString:@"/"]) {
+                  self.title = @"Root";
+              } else {
+                  self.title = self.currentPath.lastPathComponent;
+              }
+
+              UIBarButtonItem *refresh = [[UIBarButtonItem alloc]
+                  initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                       target:self
+                                       action:@selector(reload)];
+              UIBarButtonItem *root = [[UIBarButtonItem alloc]
+                  initWithTitle:@"Root"
+                          style:UIBarButtonItemStylePlain
+                         target:self
+                         action:@selector(goRoot)];
+              self.navigationItem.rightBarButtonItems = @[refresh, root];
+
+              [self reload];
+          }
+
+          - (void)goRoot {
+              RootViewController *vc = [[RootViewController alloc] initWithPath:@"/"];
+              [self.navigationController pushViewController:vc animated:YES];
+          }
+
+          - (void)reload {
+              NSMutableArray<NSString *> *list = [NSMutableArray array];
+
+              if (![self.currentPath isEqualToString:@"/"]) {
+                  [list addObject:@".."];
+              }
+
+              NSError *err = nil;
+              NSArray<NSString *> *contents =
+                  [[NSFileManager defaultManager] contentsOfDirectoryAtPath:self.currentPath
+                                                                      error:&err];
+
+              if (err) {
+                  self.items = list;
+                  [self.tableView reloadData];
+
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      UIAlertController *alert = [UIAlertController
+                          alertControllerWithTitle:@"Error"
+                                           message:err.localizedDescription
+                                    preferredStyle:UIAlertControllerStyleAlert];
+                      [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                                style:UIAlertActionStyleDefault
+                                                              handler:nil]];
+                      [self presentViewController:alert animated:YES completion:nil];
+                  });
+                  return;
+              }
+
+              NSArray<NSString *> *sorted = [contents sortedArrayUsingComparator:
+                  ^NSComparisonResult(NSString *a, NSString *b) {
+                      BOOL da = NO, db = NO;
+                      NSString *pa = [self.currentPath stringByAppendingPathComponent:a];
+                      NSString *pb = [self.currentPath stringByAppendingPathComponent:b];
+
+                      [[NSFileManager defaultManager] fileExistsAtPath:pa isDirectory:&da];
+                      [[NSFileManager defaultManager] fileExistsAtPath:pb isDirectory:&db];
+
+                      if (da != db) {
+                          return da ? NSOrderedAscending : NSOrderedDescending;
+                      }
+                      return [a localizedCaseInsensitiveCompare:b];
+                  }];
+
+              [list addObjectsFromArray:sorted];
+              self.items = list;
+              [self.tableView reloadData];
+          }
+
+          - (NSInteger)tableView:(UITableView *)tableView
+           numberOfRowsInSection:(NSInteger)section {
+              return self.items.count;
+          }
+
+          - (UITableViewCell *)tableView:(UITableView *)tableView
+                   cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+              static NSString *cellId = @"cell";
+
+              UITableViewCell *cell =
+                  [tableView dequeueReusableCellWithIdentifier:cellId];
+              if (!cell) {
+                  cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                reuseIdentifier:cellId];
+              }
+
+              NSString *name = self.items[indexPath.row];
+
+              if ([name isEqualToString:@".."]) {
+                  cell.textLabel.text = @"..";
+                  cell.detailTextLabel.text = @"Parent folder";
+                  cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                  return cell;
+              }
+
+              NSString *full = [self.currentPath stringByAppendingPathComponent:name];
+              BOOL isDir = NO;
+              [[NSFileManager defaultManager] fileExistsAtPath:full isDirectory:&isDir];
+
+              cell.textLabel.text = name;
+
+              if (isDir) {
+                  cell.detailTextLabel.text = @"Folder";
+                  cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+              } else {
+                  NSDictionary *attrs =
+                      [[NSFileManager defaultManager] attributesOfItemAtPath:full error:nil];
+                  NSNumber *size = attrs[NSFileSize];
+
+                  cell.detailTextLabel.text = [NSByteCountFormatter
+                      stringFromByteCount:size.longLongValue
+                               countStyle:NSByteCountFormatterCountStyleFile];
+                  cell.accessoryType = UITableViewCellAccessoryNone;
+              }
+
+              return cell;
+          }
+
+          - (void)tableView:(UITableView *)tableView
+          didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+              [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+              NSString *name = self.items[indexPath.row];
+
+              if ([name isEqualToString:@".."]) {
+                  NSString *parent = [self.currentPath stringByDeletingLastPathComponent];
+                  RootViewController *vc = [[RootViewController alloc] initWithPath:parent];
+
+                  NSMutableArray *stack =
+                      [self.navigationController.viewControllers mutableCopy];
+                  [stack removeLastObject];
+                  [stack addObject:vc];
+                  [self.navigationController setViewControllers:stack animated:YES];
+                  return;
+              }
+
+              NSString *full = [self.currentPath stringByAppendingPathComponent:name];
+              BOOL isDir = NO;
+              [[NSFileManager defaultManager] fileExistsAtPath:full isDirectory:&isDir];
+
+              if (isDir) {
+                  RootViewController *next =
+                      [[RootViewController alloc] initWithPath:full];
+                  [self.navigationController pushViewController:next animated:YES];
+              } else {
+                  self.previewURL = [NSURL fileURLWithPath:full];
+                  QLPreviewController *ql = [[QLPreviewController alloc] init];
+                  ql.dataSource = self;
+                  [self presentViewController:ql animated:YES completion:nil];
+              }
+          }
+
+          - (NSInteger)numberOfPreviewItemsInPreviewController:(QLPreviewController *)controller {
+              return self.previewURL ? 1 : 0;
+          }
+
+          - (id<QLPreviewItem>)previewController:(QLPreviewController *)controller
+                            previewItemAtIndex:(NSInteger)index {
+              return self.previewURL;
+          }
+
+          - (BOOL)tableView:(UITableView *)tableView
+          canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+              NSString *name = self.items[indexPath.row];
+              return ![name isEqualToString:@".."];
+          }
+
+          - (void)tableView:(UITableView *)tableView
+          commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+          forRowAtIndexPath:(NSIndexPath *)indexPath {
+              if (editingStyle != UITableViewCellEditingStyleDelete) return;
+
+              NSString *name = self.items[indexPath.row];
+              NSString *full = [self.currentPath stringByAppendingPathComponent:name];
+
+              NSError *err = nil;
+              if (![[NSFileManager defaultManager] removeItemAtPath:full error:&err]) {
+                  UIAlertController *alert = [UIAlertController
+                      alertControllerWithTitle:@"Delete failed"
+                                       message:err.localizedDescription
+                                preferredStyle:UIAlertControllerStyleAlert];
+                  [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                            style:UIAlertActionStyleDefault
+                                                          handler:nil]];
+                  [self presentViewController:alert animated:YES completion:nil];
+              } else {
+                  [self reload];
+              }
+          }
+
+          @end
+          EOF
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            make git perl curl bzip2 dpkg-dev fakeroot \
+            libplist-dev libssl-dev libxml2-dev pkg-config clang
+
+          if ! command -v ldid >/dev/null 2>&1; then
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            make -C /tmp/ldid -j"$(nproc)"
+            sudo cp /tmp/ldid/ldid /usr/local/bin/ldid
+          fi
+
+      - name: Setup Theos + SDK
+        run: |
+          export THEOS="$HOME/theos"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$THEOS/sdks"
+          git -C "$THEOS/sdks" sparse-checkout set iPhoneOS9.3.sdk || true
+
+          if [ ! -d "$THEOS/sdks/iPhoneOS9.3.sdk" ]; then
+            git -C "$THEOS/sdks" sparse-checkout set iPhoneOS9.0.sdk
+            sed -i 's/iphone:clang:9.3:9.0/iphone:clang:9.0:9.0/' app/Makefile
+          fi
+
+          cp /usr/local/bin/ldid "$THEOS/bin/ldid"
+          chmod +x "$THEOS/bin/ldid"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Build .deb
+        run: |
+          export THEOS="$HOME/theos"
+          cd app
+          make package FINALPACKAGE=1
+
+      - name: Prepare Cydia repo
+        run: |
+          mkdir -p public/debs
+          cp app/packages/*.deb public/debs/
+
+          cd public
+          dpkg-scanpackages debs /dev/null > Packages
+          gzip -9c Packages > Packages.gz
+          bzip2 -9c Packages > Packages.bz2
+
+          cat > Release <<EOF
+          Origin: Example
+          Label: Example FileManager
+          Suite: stable
+          Version: 1.0
+          Codename: ios
+          Architectures: iphoneos-arm
+          Components: main
+          Description: Simple File Manager for iOS 9
+          Date: $(date -Ru)
+          EOF
+
+          cat > index.html <<'EOF'
+          <html><body>
+          <h1>Example Cydia Repo</h1>
+          <p>Add this URL to Cydia Sources.</p>
+          </body></html>
+          EOF
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: filemanager-deb
+          path: app/packages/*.deb
+
+      - name: Publish gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./public
